@@ -1,0 +1,24 @@
+INSTALL ON YOUR PHONE (one time, needs internet only for this)
+
+1. Put this whole folder online as a website (free):
+   - Go to https://app.netlify.com/drop and drag this folder onto the page. You get a link like https://something.netlify.app
+     (Cloudflare Pages or GitHub Pages work too. The link must start with https.)
+2. Open that link on the phone and wait for the page to load fully once (this also saves the PDF tools for offline sharing).
+3. iPhone (Safari only): tap Share -> "Add to Home Screen" -> Add.
+   Android (Chrome): menu (three dots) -> "Install app" / "Add to Home Screen".
+4. Open it from the new home-screen icon. After that it works with no internet.
+
+MOVE DATA FROM THE LAPTOP TO THE PHONE
+1. On the laptop (open index.html): find the "Backup & restore" card (bottom of the Bill Calculator page, and on the Home page).
+   Choose "Bill Calculator data only" (or "Everything"), press "Save backup file".
+2. Send that .json file to the phone (WhatsApp, email, AirDrop, Google Drive, cable...). On iPhone, save it into the Files app.
+3. On the phone, open the app from the home-screen icon, press "Restore from file" and pick the file. The app reloads with the data.
+Do the same in reverse (phone: "Share backup" -> laptop: "Restore from file") to bring phone bills back.
+Restore replaces the matching data on the device you restore on, so make a backup there first if it also has new data.
+
+NOTES
+- Data is saved inside each device only. Nothing syncs by itself; use Backup & restore.
+- Data entered in the browser tab is NOT carried into the home-screen icon. Start using it from the icon (or restore a backup into it).
+- Deleting the app or clearing browser/site data erases the saved data. Make backups regularly.
+- Share buttons send a PDF through the phone's share sheet (WhatsApp etc.). If the PDF tools cannot load, the bill is shared as text.
+- When you replace index.html with a newer version, also change the version number at the top of sw.js (for example v2 -> v3) so phones refresh.
