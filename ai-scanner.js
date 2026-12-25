@@ -8,7 +8,8 @@
 
   const SETTINGS_KEY = 'paytrack_scan_settings_v1';   // {url, code} on this device only; left out of backups
   const UNDO_KEY = 'paytrack_scan_undo_v1';
-  const UNDO_KEYS = ['paytrack_tables_v1', 'paytrack_active_table_v1', 'paytrack_employees', 'paytrack_columns', 'paytrack_attendance_archive_v1',
+  const LEARN_KEY = 'paytrack_learned_v1';          // corrections you confirmed (included in "Everything" backups)
+  const UNDO_KEYS = [LEARN_KEY, 'paytrack_tables_v1', 'paytrack_active_table_v1', 'paytrack_employees', 'paytrack_columns', 'paytrack_attendance_archive_v1',
     'paytrack_staff_directory_v1', 'paytrack_bill_calculator_v1', 'mama_nour_weaver_production_v1', 'paytrack_selected_month'];
   const TYPE_LABEL = { attendance: 'Attendance sheet', receipt: 'Receipt', invoice: 'Invoice', payroll: 'Payroll document', employee: 'Employee document',
     financial_statement: 'Financial statement', production_report: 'Production report', general_table: 'General table', unknown: 'Not identified' };
@@ -75,9 +76,43 @@
     }
     return { id: '', level: 'none' };
   }
+  /* ================= learning from your corrections ================= */
+  const KINDS = ['names', 'columns', 'sizes', 'models', 'grades', 'customers'];
+  function learned() {
+    let o = {}; try { o = JSON.parse(localStorage.getItem(LEARN_KEY) || '{}') || {}; } catch (_) {}
+    KINDS.forEach(k => { if (!o[k] || typeof o[k] !== 'object') o[k] = {}; });
+    return o;
+  }
+  const learnedCount = () => { const o = learned(); return KINDS.reduce((a, k) => a + Object.keys(o[k]).length, 0); };
+  const recall = (kind, read) => { const k = tokenise(read || ''), map = learned()[kind]; return k && Object.prototype.hasOwnProperty.call(map, k) ? map[k] : ''; };
+  /* called only after a successful save, so nothing is learned from a cancelled or unfinished review */
+  function learnFrom(type, dr) {
+    const o = learned();
+    const set = (kind, read, fixed) => { const k = tokenise(read || ''); if (k && k !== '__proto__' && fixed) o[kind][k] = fixed; };
+    const person = p => {
+      const id = p.match === '__new' ? p.created : p.match, d = id && findEmp(id);
+      if (!d) return;
+      if (similarity(p.written, d.name) < 1) set('names', p.written, d.id); else delete o.names[tokenise(p.written)];
+    };
+    if (type === 'attendance' || type === 'production_report') dr.rows.filter(r => r.include).forEach(r => person(dr.persons[r.p]));
+    else if (type === 'payroll') dr.persons.forEach(p => {
+      const inc = p.fields.filter(f => f.include);
+      if (inc.length) person(p);
+      inc.forEach(f => { if (f.column !== f.auto) set('columns', f.label, f.column); });
+    });
+    else if (type === 'employee') dr.records.forEach(p => { if (p.match !== '__new' && p.rows && p.rows.some(r => r.include)) person(p); });
+    else {
+      dr.items.filter(i => i.include).forEach(i => { if (i.sizeId !== '__new' && i.sizeId !== i.autoSize) set('sizes', i.sizeText || i.desc, i.sizeId); });
+      [['models', 'model'], ['grades', 'grade'], ['customers', 'customer']].forEach(([kind, f]) => { if (dr.read[f] && clean(dr[f]) !== dr.read[f]) set(kind, dr.read[f], clean(dr[f])); });
+    }
+    try { localStorage.setItem(LEARN_KEY, JSON.stringify(o)); } catch (_) {}
+  }
   function makePerson(nameAsWritten, suggested, dir) {
-    const m = matchName(nameAsWritten, suggested, dir);
-    return { name: clean(nameAsWritten), written: String(nameAsWritten || ''), match: m.id, level: m.level, confirmed: m.level === 'exact', addAs: clean(nameAsWritten) };
+    let m = matchName(nameAsWritten, suggested, dir);
+    const id = recall('names', nameAsWritten);
+    // a remembered single name ("Ahmed") can mean different people, so it is only suggested, not ticked
+    if (m.level !== 'exact' && id && dir.some(d => d.id === id)) m = { id, level: tokenise(nameAsWritten).includes(' ') ? 'learned' : 'likely' };
+    return { name: clean(nameAsWritten), written: String(nameAsWritten || ''), match: m.id, level: m.level, confirmed: m.level === 'exact' || m.level === 'learned', addAs: clean(nameAsWritten) };
   }
   const personReady = p => !!p.match && (p.confirmed || p.match === '__new');
 
@@ -247,7 +282,8 @@
   const ALIASES = { basicSalary: /^(basic( salary)?|salary|اساسي|الاساسي|المرتب( الاساسي)?)$/, incentives: /^(incentives?|bonus(es)?|حوافز|حافز|مكافاه)$/, advance: /^(advance|loan|سلفه|السلفه|سلف)$/,
     insurance: /^(insurance|تامينات|التامينات)$/, overtimePay: /^(overtime( pay)?|اضافي|الاضافي)$/, deductions: /^((total )?deductions?|المستقطع|الخصومات|اجمالي الخصومات)$/, total: /^((grand )?total|net( pay| salary)?|المجموع|الاجمالي|الصافي|صافي المرتب)$/ };
   function guessColumn(field, tableId) {
-    const cols = writableColumns(tableId);
+    const cols = writableColumns(tableId), before = recall('columns', field.label);
+    if (before && cols.some(c => c.id === before)) return before;
     if (field.column_id && cols.some(c => c.id === field.column_id)) return field.column_id;
     const t = tokenise(field.label);
     const byTitle = cols.find(c => tokenise(c.title) === t);
@@ -261,7 +297,7 @@
       const p = makePerson(x.name_as_written, x.suggested_employee, dir);
       p.note = x.note || '';
       const tableId = (dir.find(d => d.id === p.match) || {}).tableId || activePaytrackTableId;
-      p.fields = list(x.fields).map(f => ({ label: f.label || '', src: f, column: guessColumn(f, tableId), category: f.category, subtotal: !!f.is_subtotal, value: num(f.amount), uncertain: !!f.uncertain, include: null }));
+      p.fields = list(x.fields).map(f => ({ label: f.label || '', src: f, column: guessColumn(f, tableId), auto: guessColumn(f, tableId), category: f.category, subtotal: !!f.is_subtotal, value: num(f.amount), uncertain: !!f.uncertain, include: null }));
       return p;
     });
     return { persons, month: /^\d{4}-\d{2}$/.test(data.period_month || '') ? data.period_month : '', ack: false };
@@ -441,13 +477,16 @@
     const b = data.bill || {}, st = billLoad();
     const items = list(b.items).map(it => {
       const text = it.size_text || it.description || '';
-      const sizeId = matchSize(it.size_text, st.sizes) || matchSize(it.description, st.sizes);
-      return { desc: it.description || '', sizeText: it.size_text || '', sizeId, newArea: sizeId ? '' : suggestArea(text), newLabel: clean(it.size_text || ''),
+      const autoSize = matchSize(it.size_text, st.sizes) || matchSize(it.description, st.sizes);
+      const before = recall('sizes', it.size_text || it.description), sizeId = st.sizes.some(s => s.id === before) ? before : autoSize;
+      return { autoSize, desc: it.description || '', sizeText: it.size_text || '', sizeId, newArea: sizeId ? '' : suggestArea(text), newLabel: clean(it.size_text || ''),
         qty: num(it.quantity), unit: num(it.unit_price), basis: it.price_basis, lineTotal: num(it.line_total), model: clean(it.model), grade: clean(it.grade), uncertain: !!it.uncertain, note: it.note || '', include: null };
     });
     const dr = { customer: clean(b.customer), model: clean(b.model || (items.find(i => i.model) || {}).model), grade: clean(b.grade || (items.find(i => i.grade) || {}).grade) || 'A',
       price: null, priceNote: '', items, discounts: list(b.discounts).map(d => ({ label: d.label || 'Discount', amount: num(d.amount), percent: num(d.percent) })),
       charges: list(b.charges).map(c => ({ label: c.label || 'Extra charge', amount: num(c.amount) })), subtotal: num(b.subtotal), total: num(b.total), addToBills: false, ackReplace: false, ackDup: false };
+    dr.read = { model: dr.model, grade: dr.grade, customer: dr.customer };
+    dr.model = recall('models', dr.model) || dr.model; dr.grade = recall('grades', dr.grade) || dr.grade; dr.customer = recall('customers', dr.customer) || dr.customer;
     // price per square metre, in order of trust
     const area = it => it.sizeId ? Number(st.sizes.find(s => s.id === it.sizeId).area) : Number(it.newArea);
     const perM2 = [...new Set(items.filter(i => i.basis === 'per_m2' && i.unit > 0).map(i => r2(i.unit)))];
@@ -717,6 +756,7 @@
     let result;
     try {
       result = HANDLERS[item.type][2](item.draft);
+      learnFrom(item.type, item.draft);
       saveAllData({ silent: true });
     } catch (e) {
       try { localStorage.removeItem(UNDO_KEY); restore(before); } catch (_) {}
@@ -750,7 +790,7 @@
     const dir = directory(), many = paytrackTables.length > 1;
     const opts = [['', '— not matched: choose —']].concat(dir.map(d => [d.id, d.name + (many ? ' (' + d.tableName + ')' : '')]));
     if (allowNew !== false) opts.push(['__new', '+ Add as new employee']);
-    const badge = p.match === '__new' ? ['sc-b-new', 'New employee'] : !p.match ? ['sc-b-bad', p.level === 'ambiguous' ? 'Several possible matches' : 'Not found'] : p.confirmed ? ['sc-b-ok', 'Matched'] : ['sc-b-check', 'Please check'];
+    const badge = p.match === '__new' ? ['sc-b-new', 'New employee'] : !p.match ? ['sc-b-bad', p.level === 'ambiguous' ? 'Several possible matches' : 'Not found'] : p.confirmed ? ['sc-b-ok', p.level === 'learned' ? 'Matched from your earlier correction' : 'Matched'] : ['sc-b-check', 'Please check'];
     return '<div class="sc-person"><div><div class="sc-name" dir="auto">' + esc(p.written || '(no name)') + '</div><span class="sc-badge ' + badge[0] + '">' + badge[1] + '</span></div>' +
       '<div class="sc-match">' + select(path + '.match', p.match, opts, false, 'Matching employee') +
       (p.match && p.match !== '__new' && !p.confirmed ? check(path + '.confirmed', false, false, 'Yes, correct') : '') + '</div></div>';
@@ -843,7 +883,9 @@
     return '<div class="sc-card"><h3>Scanner settings</h3><p class="sc-muted">The backend keeps the secret AI key. Enter its address and the access code you chose (see SETUP-AI-SCANNER.md).</p>' +
       '<label>Backend address<input class="sc-in" id="sc-url" type="url" dir="ltr" placeholder="https://paytrack-scanner.yourname.workers.dev" value="' + esc(s.url || window.PAYTRACK_SCAN_ENDPOINT || '') + '"></label>' +
       '<label>Access code<input class="sc-in" id="sc-code" type="password" dir="ltr" autocomplete="off" value="' + esc(s.code || '') + '"></label>' +
-      '<div class="sc-actions">' + btn('save-settings', 'Save and test', 'sc-primary') + btn('upload', 'Back') + '</div><div id="sc-test" role="status"></div></div>';
+      '<div class="sc-actions">' + btn('save-settings', 'Save and test', 'sc-primary') + btn('upload', 'Back') + '</div><div id="sc-test" role="status"></div></div>' +
+      '<div class="sc-card"><h3>Learned from your corrections</h3><p class="sc-muted">' + learnedCount() + ' remembered. When you fix an employee, payroll column, size, model, grade or customer and save, PayTrack uses your fix next time. Numbers and dates are read fresh each time.</p>' +
+      (learnedCount() ? '<div class="sc-actions">' + btn('forget', 'Forget all') + '</div>' : '') + '</div>';
   }
   async function saveSettings() {
     const url = $('#sc-url').value.trim(), code = $('#sc-code').value, out = $('#sc-test');
@@ -952,6 +994,7 @@
     else if (act === 'settings') { view = 'settings'; render$(); }
     else if (act === 'upload') { view = 'upload'; render$(); }
     else if (act === 'save-settings') saveSettings();
+    else if (act === 'forget') { if (confirm('Forget everything learned from your corrections?')) { localStorage.removeItem(LEARN_KEY); render$(); } }
     else if (act === 'pick') { active = +b.getAttribute('data-i'); render$(); }
     else if (act === 'edit') { item.draft.editing = !item.draft.editing; render$(); }
     else if (act === 'confirm') confirmSave();
