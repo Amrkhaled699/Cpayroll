@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PayTrack phone preview</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:#e9edf3;font-family:system-ui,sans-serif;display:flex;gap:32px;align-items:center;justify-content:center;flex-wrap:wrap;padding:24px}
+.phone{width:calc(var(--w) + 28px);height:calc(var(--h) + 28px);background:#111;border-radius:52px;padding:14px;box-shadow:0 20px 50px rgba(0,0,0,.35),inset 0 0 0 2px #333;position:relative;flex:none}
+.phone::before{content:"";position:absolute;top:22px;left:50%;transform:translateX(-50%);width:110px;height:26px;background:#000;border-radius:14px;z-index:3;pointer-events:none}
+iframe{width:var(--w);height:var(--h);border:0;border-radius:38px;background:#fff;display:block}
+.panel{background:#fff;border-radius:16px;padding:18px;box-shadow:0 4px 16px rgba(0,0,0,.1);width:230px}
+.panel h3{margin:0 0 10px;font-size:15px}
+.panel button,.panel select{display:block;width:100%;margin:6px 0;padding:9px;border-radius:10px;border:1px solid #cbd5e1;background:#f8fafc;font-size:14px;cursor:pointer}
+.panel button:hover{background:#e0e7ff}
+.panel small{color:#64748b;display:block;margin-top:8px}
+</style></head><body>
+<div class="phone" id="ph" style="--w:390px;--h:780px"><iframe id="fr" src="index.html"></iframe></div>
+<div class="panel">
+<h3>Phone preview</h3>
+<select id="dev"><option value="390x780">iPhone 14 (390×780)</option><option value="360x740">Android small (360×740)</option><option value="430x880">iPhone Pro Max (430×880)</option><option value="320x640">Small phone (320×640)</option></select>
+<button onclick="go('home')">Home</button>
+<button onclick="go('payroll')">Payroll</button>
+<button onclick="go('attendance')">Attendance</button>
+<button onclick="go('staff')">Employees</button>
+<button onclick="go('bill')">Bills</button>
+<button onclick="dark()">Toggle dark mode</button>
+<button onclick="fr.contentWindow.location.reload()">Reload</button>
+<small>Interactive. It runs the real app at phone width, so the phone layout rules apply.</small>
+</div>
+<script>
+const fr=document.getElementById('fr'),ph=document.getElementById('ph');
+function go(t){try{fr.contentWindow.switchTab(t)}catch(e){alert('Wait for the app to load')}}
+function dark(){try{fr.contentWindow.togglePayTrackDarkMode()}catch(e){}}
+document.getElementById('dev').onchange=e=>{const [w,h]=e.target.value.split('x');ph.style.setProperty('--w',w+'px');ph.style.setProperty('--h',h+'px')};
+</script></body></html>
