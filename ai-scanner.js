@@ -103,7 +103,8 @@
     else if (type === 'employee') dr.records.forEach(p => { if (p.match !== '__new' && p.rows && p.rows.some(r => r.include)) person(p); });
     else {
       dr.items.filter(i => i.include).forEach(i => { if (i.sizeId !== '__new' && i.sizeId !== i.autoSize) set('sizes', i.sizeText || i.desc, i.sizeId); });
-      [['models', 'model'], ['grades', 'grade'], ['customers', 'customer']].forEach(([kind, f]) => { if (dr.read[f] && clean(dr[f]) !== dr.read[f]) set(kind, dr.read[f], clean(dr[f])); });
+      [['models', 'model'], ['grades', 'grade'], ['customers', 'customer']].forEach(([kind, f]) => { if (!dr.read[f]) return;
+        if (clean(dr[f]) !== dr.read[f]) set(kind, dr.read[f], clean(dr[f])); else delete o[kind][tokenise(dr.read[f])]; });
     }
     try { localStorage.setItem(LEARN_KEY, JSON.stringify(o)); } catch (_) {}
   }
@@ -464,6 +465,15 @@
     const t = tokenise(text);
     return (t && (sizes.find(s => tokenise(s.label) === t) || {}).id) || '';
   }
+  /* the saved size nearest to the written one. Every side must be within 8%, so a clearly different size stays new. */
+  function nearestSize(text, sizes) {
+    const shape = t => { const p = sizePair(t); if (!p) return null; const q = p[0] < 10 && p[1] < 10 ? p.map(v => v * 100) : p; return [...q].sort((a, b) => a - b); };
+    const want = shape(text);
+    if (!want) return '';
+    const near = sizes.map(s => { const q = shape(s.label); return q && { id: s.id, off: Math.max(...q.map((v, i) => Math.abs(v - want[i]) / v)) }; })
+      .filter(x => x && x.off <= 0.08).sort((a, b) => a.off - b.off);
+    return near.length && (near.length === 1 || near[1].off - near[0].off > 0.005) ? near[0].id : '';
+  }
   /* Only a suggestion for a size that is not in the calculator yet; the user sees it and can change it. */
   function suggestArea(text) {
     const p = sizePair(text); if (!p) return '';
@@ -477,9 +487,10 @@
     const b = data.bill || {}, st = billLoad();
     const items = list(b.items).map(it => {
       const text = it.size_text || it.description || '';
-      const autoSize = matchSize(it.size_text, st.sizes) || matchSize(it.description, st.sizes);
+      const exact = matchSize(it.size_text, st.sizes) || matchSize(it.description, st.sizes);
+      const close = exact ? '' : nearestSize(it.size_text, st.sizes) || nearestSize(it.description, st.sizes), autoSize = exact || close;
       const before = recall('sizes', it.size_text || it.description), sizeId = st.sizes.some(s => s.id === before) ? before : autoSize;
-      return { autoSize, desc: it.description || '', sizeText: it.size_text || '', sizeId, newArea: sizeId ? '' : suggestArea(text), newLabel: clean(it.size_text || ''),
+      return { autoSize, nearId: sizeId === close ? close : '', desc: it.description || '', sizeText: it.size_text || '', sizeId, newArea: sizeId ? '' : suggestArea(text), newLabel: clean(it.size_text || ''),
         qty: num(it.quantity), unit: num(it.unit_price), basis: it.price_basis, lineTotal: num(it.line_total), model: clean(it.model), grade: clean(it.grade), uncertain: !!it.uncertain, note: it.note || '', include: null };
     });
     const dr = { customer: clean(b.customer), model: clean(b.model || (items.find(i => i.model) || {}).model), grade: clean(b.grade || (items.find(i => i.grade) || {}).grade) || 'A',
@@ -487,6 +498,8 @@
       charges: list(b.charges).map(c => ({ label: c.label || 'Extra charge', amount: num(c.amount) })), subtotal: num(b.subtotal), total: num(b.total), addToBills: false, ackReplace: false, ackDup: false };
     dr.read = { model: dr.model, grade: dr.grade, customer: dr.customer };
     dr.model = recall('models', dr.model) || dr.model; dr.grade = recall('grades', dr.grade) || dr.grade; dr.customer = recall('customers', dr.customer) || dr.customer;
+    // a size that is not in the calculator yet is added when its area follows from the written size
+    items.forEach(i => { if (!i.sizeId && Number(i.newArea) > 0) i.sizeId = '__new'; });
     // price per square metre, in order of trust
     const area = it => it.sizeId ? Number(st.sizes.find(s => s.id === it.sizeId).area) : Number(it.newArea);
     const perM2 = [...new Set(items.filter(i => i.basis === 'per_m2' && i.unit > 0).map(i => r2(i.unit)))];
@@ -496,8 +509,34 @@
     else if (perM2.length > 1) dr.priceNote = 'Lines have different prices per m². The calculator holds one price per bill: enter it, or scan each group separately.';
     else if (derived.length && derived.every(x => Math.abs(x - derived[0]) / derived[0] < 0.005)) { dr.price = r2(derived[0]); dr.priceNote = 'Calculated from unit price ÷ size area'; }
     else if (derived.length) dr.priceNote = 'Unit prices give different prices per m². The calculator holds one price per bill: check and enter it.';
-    else { const m = billFindModel(st, dr.model); if (m) { dr.price = billModelPriceForGrade(m, dr.grade); dr.priceNote = 'Not on the document: taken from your Models list (' + m.name + ', grade ' + dr.grade + ')'; } }
+    if (!(dr.price > 0) && !perM2.length && !derived.length && num(st.price) > 0) { dr.price = num(st.price); dr.priceNote = 'Not on the document: the price now in your calculator. Check it.'; }
+    // the document's own price is kept aside; a price in your Models list for this model wins
+    dr.docPrice = dr.price; dr.docNote = dr.priceNote; dr.written = num(b.price_per_m2) > 0 || perM2.length === 1 || (derived.length > 0 && dr.price > 0);
+    dr.priceFrom = dr.price > 0 ? (dr.written ? 'document' : 'calculator') : '';
+    dr.matched = {};
+    const useSaved = (field, names) => {
+      const hit = closeName(dr[field], names);
+      if (hit && hit !== dr[field]) { if (tokenise(hit) !== tokenise(dr[field])) dr.matched[field] = dr[field]; dr[field] = hit; }
+    };
+    useSaved('customer', st.clients); useSaved('model', st.models.map(m => String(m.name)));
+    priceFromModel(dr, st);
+    dr.saveClient = true; dr.saveModel = true;
     return dr;
+  }
+  /* a saved spelling of a name: the same name, or one clearly meant (numbers must agree: "Velour 5" is never "Velour 7") */
+  function closeName(name, names) {
+    if (!name) return '';
+    const digits = v => (tokenise(v).match(/\d+/g) || []).join(',');
+    const same = names.find(n => tokenise(n) === tokenise(name));
+    if (same) return same;
+    const near = names.filter(n => digits(n) === digits(name)).map(n => ({ n, s: similarity(n, name) })).filter(x => x.s >= 0.8).sort((a, b) => b.s - a.s);
+    return near.length && (near.length === 1 || near[0].s - near[1].s >= 0.05) ? near[0].n : '';
+  }
+  const findModel = (st, name) => billFindModel(st, name) || (name ? st.models.find(m => tokenise(m.name) === tokenise(name)) : null);
+  function priceFromModel(dr, st) {
+    const m = findModel(st, dr.model), p = m ? billModelPriceForGrade(m, dr.grade) : 0;
+    if (p > 0) { dr.price = p; dr.priceFrom = 'list'; dr.priceNote = 'From your Models list: ' + m.name + ', grade ' + (dr.grade || 'A'); }
+    else if (dr.priceFrom === 'list') { dr.price = dr.docPrice; dr.priceNote = dr.docNote; dr.priceFrom = dr.price > 0 ? (dr.written ? 'document' : 'calculator') : ''; }
   }
   function checkBill(dr) {
     const st = billLoad(), price = num(dr.price) || 0;
@@ -510,13 +549,14 @@
       if (!it.sizeId) it.errors.push('Size is not in the calculator: choose one or add it');
       else if (!(it.area > 0)) it.errors.push('Enter the area in m² for the new size');
       if (it.sizeId === '__new') it.notes.push('New size will be added. Check the area.');
+      if (it.nearId && it.sizeId === it.nearId && size) it.notes.push('Written "' + (it.sizeText || it.desc) + '". Closest saved size ' + size.label + ' is used: check it.');
       if (it.uncertain) it.notes.push('Unclear on the document' + (it.note ? ': ' + it.note : ''));
       it.m2 = it.area > 0 && it.qty > 0 ? it.area * it.qty : 0;
       it.amount = it.m2 * price;
       if (it.unit != null && it.qty != null && it.lineTotal != null && Math.abs(it.unit * (it.basis === 'per_m2' ? it.m2 : it.qty) - it.lineTotal) > 0.5 && it.basis !== 'unknown') it.errors.push('Line total on the document (' + money(it.lineTotal) + ') does not match price × quantity');
       else if (price && it.lineTotal != null && it.m2 && Math.abs(it.amount - it.lineTotal) > 0.5) it.notes.push('Document line: ' + money(it.lineTotal) + ', calculator: ' + money(it.amount));
       const blocking = it.errors.filter(e => !/^Line total/.test(e));
-      if (blocking.length) it.include = false; else if (it.include == null) it.include = !it.uncertain && it.sizeId !== '__new' && it.errors.length === 0;
+      if (blocking.length) it.include = false; else if (it.include == null) it.include = !it.uncertain && it.errors.length === 0;
     });
     const inc = dr.items.filter(i => i.include);
     dr.m2 = inc.reduce((a, i) => a + i.m2, 0);
@@ -525,8 +565,12 @@
     dr.extra = r2(dr.charges.reduce((a, c) => a + (c.amount || 0), 0));
     dr.final = r2(dr.calc - dr.disc + dr.extra);
     if (!price) dr.warns.push('No price per m². Counts can be filled; the total stays 0 until you enter a price.');
-    const m = billFindModel(st, dr.model);
-    if (m && price && Math.abs(billModelPriceForGrade(m, dr.grade) - price) > 0.005) dr.warns.push('Your Models list has ' + billModelPriceForGrade(m, dr.grade) + ' per m² for this model and grade; the document gives ' + r2(price));
+    const m = findModel(st, dr.model), listPrice = m ? billModelPriceForGrade(m, dr.grade) : 0;
+    if (listPrice > 0 && price && Math.abs(listPrice - price) > 0.005) dr.warns.push('Your Models list has ' + listPrice + ' per m² for this model and grade, but ' + r2(price) + ' is used here.');
+    else if (dr.written && dr.docPrice > 0 && price && Math.abs(dr.docPrice - price) > 0.005) dr.warns.push('The document gives ' + r2(dr.docPrice) + ' per m², but ' + r2(price) + ' from your Models list is used.');
+    dr.newClient = !!dr.customer && !st.clients.some(c => billClientKey(c) === billClientKey(dr.customer));
+    // a new model or a missing grade price can be saved, but never with the leftover calculator price
+    dr.newModel = !!dr.model && !(listPrice > 0) && price > 0 && dr.priceFrom !== 'calculator';
     if (new Set(inc.map(i => i.model + '|' + i.grade).filter(x => x !== '|')).size > 1) dr.warns.push('The lines have different models or grades. The calculator holds one of each per bill: tick one group, save, then scan again for the next.');
     if (dr.discounts.length || dr.charges.length) dr.warns.push('The Bill Calculator has no discount or extra-charge field, so these are checked here but NOT added to the saved total.');
     if (price && dr.items.every(i => i.include)) {
@@ -551,6 +595,13 @@
       counts[id] = r2((Number(counts[id]) || 0) + i.qty);
     });
     st.counts = counts; st.price = num(dr.price) > 0 ? String(r2(dr.price)) : '';
+    if (dr.newClient && dr.saveClient) st.clients.push(dr.customer);
+    if (dr.newModel && dr.saveModel) {
+      // only the price for this grade is stored; the other grade is left for you to enter
+      const key = String(dr.grade || 'A').trim().toUpperCase() === 'B' ? 'priceB' : 'priceA';
+      const old = findModel(st, dr.model);
+      if (old) old[key] = r2(dr.price); else st.models.push({ name: dr.model, [key]: r2(dr.price) });
+    }
     billSave(st);
     switchTab('bill'); billSubTab('calc');
     const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
@@ -652,6 +703,18 @@
     return data;
   }
   const toBase64 = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = () => rej(new Error('Could not read the file.')); r.readAsDataURL(blob); });
+  /* grey, dim or pencil photos: stretch light and dark apart. Good scans are left as they are. */
+  function sharpenContrast(g, w, h) {
+    const im = g.getImageData(0, 0, w, h), d = im.data, hist = new Array(256).fill(0);
+    const lum = i => (d[i] * 3 + d[i + 1] * 6 + d[i + 2]) / 10 | 0;
+    for (let i = 0; i < d.length; i += 4) hist[lum(i)]++;
+    const at = share => { let n = 0; for (let v = 0; v < 256; v++) { n += hist[v]; if (n >= share * w * h) return v; } return 255; };
+    const lo = at(0.005), hi = at(0.95);
+    if (hi - lo < 40 || (lo < 40 && hi > 225)) return;
+    const k = 255 / (hi - lo);
+    for (let i = 0; i < d.length; i += 4) for (let j = 0; j < 3; j++) d[i + j] = (d[i + j] - lo) * k;   // the array clamps to 0–255
+    g.putImageData(im, 0, 0);
+  }
   async function preparePayload(file) {
     if (file.type === 'application/pdf' || /\.pdf$/i.test(file.name)) {
       if (file.size > MAX_PDF) throw new Error('PDF is larger than 8 MB. Split it or photograph the pages.');
@@ -661,10 +724,11 @@
     const url = URL.createObjectURL(file);
     try {
       const img = await new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = () => rej(new Error('This image format cannot be opened. Use JPG or PNG.')); i.src = url; });
-      const k = Math.min(1, 2500 / Math.max(img.naturalWidth, img.naturalHeight));
+      const k = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
       const c = document.createElement('canvas'); c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
       const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
-      const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.9));
+      sharpenContrast(g, c.width, c.height);
+      const blob = await new Promise(res => c.toBlob(res, 'image/jpeg', 0.85));
       return { media_type: 'image/jpeg', data: await toBase64(blob), name: file.name };
     } finally { URL.revokeObjectURL(url); }
   }
@@ -672,7 +736,7 @@
     const dir = directory(), st = billLoad(), cols = new Map();
     dir.map(d => d.tableId).concat(activePaytrackTableId).forEach(t => writableColumns(t).forEach(c => cols.set(c.id, c.title)));
     return { today: getTodayDateStr(), selected_month: selectedPayrollMonth, employees: [...new Set(dir.map(d => d.name).filter(Boolean))],
-      columns: [...cols].map(([id, title]) => ({ id, title })), models: st.models.map(m => m.name), sizes: st.sizes.map(s => s.label) };
+      columns: [...cols].map(([id, title]) => ({ id, title })), models: st.models.map(m => m.name), clients: st.clients, sizes: st.sizes.map(s => s.label) };
   }
 
   /* ================= queue ================= */
@@ -702,6 +766,7 @@
       progress('Uploading…');
       const res = await post({ action: 'scan', file: item.payload, context: scanContext(), force_type: item.force || null }, abort.signal);
       progress('AI is reading the document…');
+      item.model = (res.headers && res.headers.get('X-Model')) || '';
       item.data = await readStream(res, n => progress('AI is extracting the information… (' + (n / 1000).toFixed(1) + ' KB)'));
       item.type = item.force || item.data.document_type;
       item.draft = null;
@@ -749,8 +814,8 @@
   function confirmSave() {
     const item = queue[active];
     if (!item || item.status !== 'ready') return;
-    HANDLERS[item.type][1](item.draft);
-    const b = blockers(item);
+    let b;
+    try { HANDLERS[item.type][1](item.draft); b = blockers(item); } catch (e) { console.error(e); alert('Could not check this document, so nothing was saved. ' + e.message); return; }
     if (b.length) { toast(b[0], 'error'); render$(); return; }
     const before = snapshot();
     let result;
@@ -769,7 +834,7 @@
     queue.forEach(q => { if (q !== item && q.status === 'ready') q.draft = null; });     // re-check against the new data
     toast(result.message);
     const next = queue.findIndex(q => ['ready', 'askType', 'reading', 'queued', 'error'].includes(q.status));
-    if (next >= 0) { active = next; render$(); } else render$();
+    if (next >= 0) { active = next; render$(); } else { render$(); closeScanner(); }
   }
   function undo() {
     let s; try { s = JSON.parse(localStorage.getItem(UNDO_KEY) || 'null'); } catch (_) {}
@@ -835,12 +900,17 @@
       '</tbody></table></div>' + (p.other.length ? '<div class="sc-muted">Also found: ' + p.other.map(o => esc(o.label + ': ' + o.value)).join(' · ') + '</div>' + check('records.' + i + '.keepOther', p.keepOther, false, 'Add these to the employee’s notes') : '') +
       (p.missing.length ? '<div class="sc-warn">Missing: ' + esc(p.missing.join(', ')) + '</div>' : '') + '</div>').join('');
   }
+  function billName(item, field, listId) {
+    const read = item.draft.matched[field];
+    return input(item, field, item.draft[field], 'text', 'list="' + listId + '" autocomplete="off"').replace(' disabled', '') +
+      (read ? '<small class="sc-warn">Read as "' + esc(read) + '". Matched to your saved list: check it.</small>' : '');
+  }
   function viewBill(item) {
     const d = item.draft, st = billLoad();
     const sizes = [['', '— choose size —']].concat(st.sizes.map(s => [s.id, s.label + ' (' + s.area + ' m²)']), [['__new', '+ Add new size']]);
-    return '<div class="sc-card"><div class="sc-grid"><label>Customer (المطلوب من السيد)' + input(item, 'customer', d.customer) + '</label><label>Model (الموديل)' + input(item, 'model', d.model) + '</label><label>Grade (فئة)' + input(item, 'grade', d.grade) + '</label><label>Price per m² (سعر المتر)' + input(item, 'price', d.price, 'number', 'step="any" min="0"') + '<small class="sc-muted">' + esc(d.priceNote) + '</small></label></div></div>' +
+    return '<div class="sc-card"><div class="sc-grid"><label>Customer (المطلوب من السيد)' + billName(item, 'customer', 'bill-clients-list') + '</label><label>Model (الموديل)' + billName(item, 'model', 'bill-models-list') + '</label><label>Grade (فئة)' + input(item, 'grade', d.grade).replace(' disabled', '') + '</label><label>Price per m² (سعر المتر)' + input(item, 'price', d.price, 'number', 'step="any" min="0"').replace(' disabled', '') + '<small class="sc-muted">' + esc(d.priceNote) + '</small></label></div></div>' +
       '<div class="sc-scroll"><table class="sc-t"><thead><tr><th>Fill</th><th>On the document</th><th>Size</th><th>Qty (العدد)</th><th>Unit price</th><th>m²</th><th>Amount</th><th>Checks</th></tr></thead><tbody>' +
-      d.items.map((it, i) => { const path = 'items.' + i; return '<tr class="' + (it.errors.length ? 'sc-row-bad' : it.uncertain ? 'sc-row-warn' : '') + '"><td>' + check(path + '.include', it.include, it.errors.some(e => !/^Line total/.test(e))) + '</td>' +
+      d.items.map((it, i) => { const path = 'items.' + i; return '<tr class="' + (it.errors.length ? 'sc-row-bad' : it.uncertain || (it.nearId && it.sizeId === it.nearId) ? 'sc-row-warn' : '') + '"><td>' + check(path + '.include', it.include, it.errors.some(e => !/^Line total/.test(e))) + '</td>' +
         '<td dir="auto">' + esc(it.desc) + (it.sizeText ? '<div class="sc-muted">' + esc(it.sizeText) + '</div>' : '') + '</td><td>' + select(path + '.sizeId', it.sizeId, sizes, false, 'Size') +
         (it.sizeId === '__new' ? '<input class="sc-in" data-f="' + path + '.newLabel" value="' + esc(it.newLabel) + '" placeholder="Size name"><input class="sc-in" type="number" step="any" data-f="' + path + '.newArea" value="' + esc(it.newArea) + '" placeholder="Area m²">' : '') + '</td>' +
         '<td>' + input(item, path + '.qty', it.qty, 'number', 'step="any" style="width:80px"') + '</td><td>' + (it.unit == null ? '—' : money(it.unit) + (it.basis === 'per_m2' ? ' /m²' : '')) + '</td><td>' + money(it.m2) + '</td><td>' + money(it.amount) + '</td><td>' + notes(it.errors, it.notes) + '</td></tr>'; }).join('') +
@@ -849,6 +919,8 @@
       d.charges.map(x => '<span>' + esc(x.label) + ' (check only)</span><b>+' + (x.amount != null ? money(x.amount) : '?') + '</b>').join('') +
       (d.discounts.length || d.charges.length ? '<span>Final total with discounts and charges</span><b>' + money(d.final) + '</b>' : '') +
       (d.total != null ? '<span>Total written on the document</span><b>' + money(d.total) + '</b>' : '') + '</div>' + notes(d.errors, d.warns) +
+      (d.newClient ? '<div>' + check('saveClient', d.saveClient, false, 'Save "' + d.customer + '" to your saved clients') + '</div>' : '') +
+      (d.newModel ? '<div>' + check('saveModel', d.saveModel, false, 'Save model "' + d.model + '" grade ' + (d.grade || 'A') + ' at ' + r2(d.price) + ' per m² to your Models list') + '</div>' : '') +
       check('addToBills', d.addToBills, false, 'Also add to TOTAL BILLS') +
       (d.replaces ? '<div>' + check('ackReplace', d.ackReplace, false, 'Replace the counts now in the calculator') + '</div>' : '') +
       (d.dup && d.addToBills ? '<div class="sc-err">A bill with the same customer and amount is already saved. ' + check('ackDup', d.ackDup, false, 'Add it again anyway') + '</div>' : '') + '</div>';
@@ -875,7 +947,7 @@
   function viewUpload() {
     return '<div class="sc-drop" id="sc-drop"><div class="sc-big">📸</div><h3>' + (hint ? 'Scan ' + TYPE_LABEL[hint].toLowerCase() : 'Scan any document') + '</h3><p class="sc-muted">Attendance sheets, receipts, invoices, payroll and employee papers, production reports. Arabic or English, printed or handwritten. The type is recognised automatically.</p>' +
       '<div class="sc-actions"><label class="sc-btn sc-primary">📷 Take photo<input type="file" accept="image/*" capture="environment" data-files></label><label class="sc-btn">📁 Upload images / PDF<input type="file" accept="image/jpeg,image/png,application/pdf,.jpg,.jpeg,.png,.pdf" multiple data-files></label></div>' +
-      '<p class="sc-muted">Files are sent over HTTPS to your own backend and on to the AI service (Google Gemini) for reading. Employee names, column titles, sizes and model names are sent with them to help matching. Nothing changes until you confirm.</p></div>' +
+      '<p class="sc-muted">Files are sent over HTTPS to your own backend and on to the AI service (Google Gemini) for reading. Employee names, client names, column titles, sizes and model names are sent with them to help matching. Nothing changes until you confirm.</p></div>' +
       (localStorage.getItem(UNDO_KEY) ? '<div class="sc-actions">' + btn('undo', '↩ Undo last scanner save') + '</div>' : '');
   }
   function viewSettings() {
@@ -923,15 +995,16 @@
       const h = HANDLERS[item.type];
       if (h) { if (!item.draft) item.draft = h[0](item.data); h[1](item.draft); }
       const unread = list(item.data.unreadable);
-      body = '<div class="sc-head"><div><b>' + TYPE_LABEL[item.type] + '</b> → ' + TARGET[item.type] + (item.data.handwritten ? ' · handwritten' : '') + '<div class="sc-muted" dir="auto">' + esc(item.data.summary) + '</div>' +
+      body = '<div class="sc-head"><div><b>' + TYPE_LABEL[item.type] + '</b> → ' + TARGET[item.type] + (item.data.handwritten ? ' · handwritten' : '') + (item.model ? ' · read by ' + esc(item.model) : '') + '<div class="sc-muted" dir="auto">' + esc(item.data.summary) + '</div>' +
         (item.hint && item.hint !== item.type && !(item.hint === 'receipt' && item.type === 'invoice') ? '<div class="sc-warn">You started from ' + TYPE_LABEL[item.hint].toLowerCase() + ', but this looks like something else.</div>' : '') + '</div>' +
         '<label class="sc-muted">Wrong type? ' + '<select class="sc-in" data-type>' + Object.keys(TARGET).map(t => '<option value="' + t + '"' + (t === item.type ? ' selected' : '') + '>' + TYPE_LABEL[t] + '</option>').join('') + '</select></label></div>' +
+        (/lite/.test(item.model || '') ? '<div class="sc-note sc-note-warn">The stronger AI models were busy, so a lighter one read this. It is weaker with handwriting: check every value, or scan again later.</div>' : '') +
         (unread.length ? '<div class="sc-note sc-note-warn"><b>Parts that could not be read:</b>' + unread.map(u => '<div dir="auto">• ' + esc(u.where) + ': ' + esc(u.reason) + '</div>').join('') + '</div>' : '') +
         (h && !(item.draft.rows || item.draft.persons || item.draft.records || item.draft.items || []).length ? '<div class="sc-note">No records of this type were found. Check the type above, or take a clearer picture.</div>' : '') +
         (!h ? viewTables(item) : ({ attendance: viewAttendance, payroll: viewPayroll, employee: viewEmployee, receipt: viewBill, invoice: viewBill, production_report: viewProduction })[item.type](item));
       if (h) {
         const n = includedCount(item), b = blockers(item);
-        foot = '<span class="sc-muted">' + n + ' item(s) ticked' + (b.length ? ' · ' + esc(b[0]) : '') + '</span>' + btn('confirm', '✅ CONFIRM & SAVE', 'sc-confirm') + btn('edit', item.draft.editing ? '✔ Done editing' : '✏️ EDIT INFORMATION') + btn('cancel', '❌ CANCEL');
+        foot = '<span class="sc-muted">' + n + ' item(s) ticked</span>' + (b.length ? '<span class="sc-why" role="alert">⚠ Not saved yet: ' + esc(b[0]) + '</span>' : '') + btn('confirm', '✅ CONFIRM & SAVE', 'sc-confirm') + btn('edit', item.draft.editing ? '✔ Done editing' : '✏️ EDIT INFORMATION') + btn('cancel', '❌ CANCEL');
       } else foot = btn('cancel', 'Close this file');
     }
     return chips + '<div class="sc-split">' + preview + '<div class="sc-result">' + body + '</div></div><div class="sc-foot">' + foot + '</div>';
@@ -970,6 +1043,15 @@
     if (/\.(ot|lateMin|value|qty|bont|hours|extra)$|^price$/.test(path)) value = num(value);
     else if (/\.values\.|^(customer|model|grade)$|\.(machine|addAs)$/.test(path)) value = clean(value);
     const d = item.draft, parts = path.split('.'), owner = setPath(d, path, value);
+    if (item.type === 'invoice' || item.type === 'receipt') {
+      if (path === 'price') { d.priceFrom = value > 0 ? 'typed' : ''; d.priceNote = 'Typed by you'; }
+      if (path === 'customer' || path === 'model') delete d.matched[path];
+      const st = billLoad(), before = d.price;
+      if (path === 'model') { const m = findModel(st, d.model); if (m) d.model = String(m.name); }
+      if (path === 'customer') d.customer = st.clients.find(c => tokenise(c) === tokenise(d.customer)) || d.customer;
+      if (path === 'model' || path === 'grade') priceFromModel(d, st);
+      if (pressing && d.price !== before) priceMoved = d.price;
+    }
     if (parts[parts.length - 1] === 'match') {
       owner.confirmed = !!value && value !== '__new'; owner.level = value ? 'manual' : 'none'; delete owner.created;
       if (parts[0] === 'records') { owner.pick = {}; owner.create = null; }
@@ -984,12 +1066,17 @@
       if (parts[0] === 'records' && parts[2] === 'values') { const r = d.records[+parts[1]]; r.uncertain = r.uncertain.filter(k => k !== parts[3]); delete r.pick[parts[3]]; }
       if (parts[0] === 'items' || parts[2] === 'fields' || parts[0] === 'rows') owner.include = null;
     }
-    render$();
+    // redrawing while a button is being pressed would swallow that press
+    if (pressing) redraw = true; else render$();
   }
+  let pressing = false, redraw = false, priceMoved = null;
+  function onPress(ev) { pressing = !!ev.target.closest('[data-act]'); priceMoved = null; }
+  function onRelease() { pressing = false; if (redraw) { redraw = false; setTimeout(render$, 0); } }
   function onClick(ev) {
     const b = ev.target.closest('[data-act]');
     if (!b) return;
     const act = b.getAttribute('data-act'), item = queue[active];
+    if (act === 'confirm' && priceMoved != null) { toast('Price changed to ' + priceMoved + ' per m². Check it, then press Confirm again.', 'error'); priceMoved = null; render$(); return; }
     if (act === 'close') closeScanner();
     else if (act === 'settings') { view = 'settings'; render$(); }
     else if (act === 'upload') { view = 'upload'; render$(); }
@@ -1018,6 +1105,8 @@
       root.innerHTML = '<div class="sc-panel" role="dialog" aria-modal="true" aria-label="AI Document Scanner"><div class="sc-top"><b>📸 AI DOCUMENT SCANNER</b><span><button type="button" class="sc-x" data-act="upload" title="Add files">＋</button><button type="button" class="sc-x" data-act="settings" title="Settings">⚙</button><button type="button" class="sc-x" data-act="close" title="Close">✕</button></span></div><div class="sc-body"></div></div>';
       document.body.appendChild(root);
       root.addEventListener('change', onChange);
+      root.addEventListener('pointerdown', onPress);
+      document.addEventListener('pointerup', onRelease); document.addEventListener('pointercancel', onRelease);
       root.addEventListener('click', onClick);
       root.addEventListener('dragover', e => { e.preventDefault(); });
       root.addEventListener('drop', e => { e.preventDefault(); if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files); });
@@ -1061,6 +1150,8 @@
 .sc-open:hover{filter:brightness(.92);transform:translateY(-1px)}
 #paytrack-home header{flex-wrap:wrap}.sc-hero{display:flex;flex-basis:100%;justify-content:center;margin-top:16px}#paytrack-home .sc-hero .sc-open{width:auto!important;margin:0!important;background:var(--ac,#315cf5)!important;color:var(--ac-on,#fff)!important;border:0!important;font-size:16px;padding:14px 26px;border-radius:12px}
 .sc-late{display:inline-block;margin-top:4px;font-size:11px;font-weight:700;color:#92400e;background:#fef3c7;border-radius:999px;padding:2px 8px}
+#toast-container{z-index:130!important}
+#sc-root .sc-why{color:#be123c;font-weight:700;flex-basis:100%}
 #sc-root{position:fixed;inset:0;z-index:120;background:rgba(15,23,42,.62);display:flex;align-items:center;justify-content:center;padding:14px;animation:sc-fade .18s}
 #sc-root[hidden]{display:none}
 .sc-panel{--sc-bg:#fff;--sc-soft:#f8fafc;--sc-line:#e2e8f0;--sc-text:#0f172a;--sc-muted:#64748b;background:var(--sc-bg);color:var(--sc-text);width:100%;max-width:1280px;height:min(92vh,100%);border-radius:16px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 20px 60px rgba(0,0,0,.4);animation:sc-up .22s}

@@ -1,5 +1,5 @@
 /* Offline cache for PayTrack. Bump CACHE when you replace index.html so phones refresh. */
-const CACHE = 'paytrack-v15';
+const CACHE = 'paytrack-v19';
 const CORE = ['./', './index.html', './manifest.webmanifest', './paytrack-icon.png', './icon-192.png', './icon-512.png',
   './apple-touch-icon.png', './ai-scanner.js', './vendor/fonts.css', './vendor/tailwindcss.js', './vendor/icons.js'];
 // PDF libraries used by the Share buttons: saved at install time so sharing a PDF also works offline later (skipped quietly if offline now).
