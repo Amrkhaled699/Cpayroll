@@ -77,7 +77,7 @@
     return { id: '', level: 'none' };
   }
   /* ================= learning from your corrections ================= */
-  const KINDS = ['names', 'columns', 'sizes', 'models', 'grades', 'customers'];
+  const KINDS = ['names', 'columns', 'sizes', 'models', 'grades', 'customers', 'reasons'];
   function learned() {
     let o = {}; try { o = JSON.parse(localStorage.getItem(LEARN_KEY) || '{}') || {}; } catch (_) {}
     KINDS.forEach(k => { if (!o[k] || typeof o[k] !== 'object') o[k] = {}; });
@@ -94,6 +94,7 @@
       if (!d) return;
       if (similarity(p.written, d.name) < 1) set('names', p.written, d.id); else delete o.names[tokenise(p.written)];
     };
+    if (type === 'attendance' && dr.listOnly) dr.rows.filter(r => r.include).forEach(r => { if (reasonKey(r.reason)) set('reasons', reasonKey(r.reason), r.status); });
     if (type === 'attendance' || type === 'production_report') dr.rows.filter(r => r.include).forEach(r => person(dr.persons[r.p]));
     else if (type === 'payroll') dr.persons.forEach(p => {
       const inc = p.fields.filter(f => f.include);
@@ -155,19 +156,35 @@
   }
   const isRecorded = log => !!log && (log.attendanceRecorded === true || log.attendanceSubmitted === true || Number(log.overtime) > 0 || !['Present', 'Friday Off', 'Not Recorded', undefined, ''].includes(log.status));
 
+  /* "بدل 12/23" and "بدل 1/5" are the same reason */
+  const reasonKey = t => digits(t || '').replace(/[\d\/\\.\-]+/g, ' ').trim();
+  /* only words with one clear meaning; anything else is chosen by you once, then remembered */
+  function reasonStatus(reason) {
+    const k = reasonKey(reason); if (!k) return 'unclear';
+    const before = recall('reasons', k);
+    if (STATUS_LABEL[before] && before !== 'unclear') return before;
+    const t = tokenise(k);
+    if (/خصم|unpaid/.test(t)) return 'unpaid_leave';
+    if (/^(اجازه|vacation|leave)$/.test(t)) return 'vacation';
+    if (/^(غياب|غايب|غائب|absent)$/.test(t)) return 'absent';
+    return 'unclear';
+  }
   function buildAttendance(data) {
     const dir = directory(), persons = [], rows = [];
     let blanks = 0;
+    const listOnly = !!data.attendance_exceptions_list;
     list(data.attendance).forEach(a => {
+      if (listOnly && !list(a.days).some(d => d.status !== 'blank')) a = { ...a, days: [{ date: data.document_date, status: 'unclear' }] };   // a name on the list is never dropped
       let pi = persons.findIndex(p => tokenise(p.written) === tokenise(a.name_as_written));
       if (pi < 0) pi = persons.push(makePerson(a.name_as_written, a.suggested_employee, dir)) - 1;
       list(a.days).forEach(d => {
         if (d.status === 'blank') { blanks++; return; }
-        rows.push({ p: pi, date: validDate(d.date) ? d.date : '', written: d.date_as_written || '', status: STATUS_LABEL[d.status] ? d.status : 'unclear',
+        const reason = clean(d.reason_as_written || '');
+        rows.push({ reason, p: pi, date: validDate(d.date) ? d.date : '', written: d.date_as_written || '', status: listOnly ? reasonStatus(reason) : STATUS_LABEL[d.status] ? d.status : 'unclear',
           late: !!d.late, lateMin: num(d.late_minutes), arrival: d.arrival_time || '', ot: num(d.overtime_hours), uncertain: !!d.uncertain, note: d.note || '', include: null });
       });
     });
-    return { persons, rows, blanks };
+    return { persons, rows, blanks, listOnly, others: listOnly, skip: {} };
   }
   function checkAttendance(dr) {
     const dir = directory(), today = getTodayDateStr(), seen = new Map();
@@ -199,10 +216,23 @@
         }
         if (typeof rpIsReplDay === 'function' && (rpIsReplDay(entry.emp.id, row.date) || rpIsCompensated(entry.emp.id, row.date))) warns.push('This date is part of a بدل يوم record');
       }
+      if (dr.listOnly && !row.reason) warns.push('No reason read beside this name');
       row.errors = errors; row.warns = warns;
       const safe = !errors.length && !row.uncertain && !row.duplicate && !row.conflict && !warns.some(w => /twice|future|year old|بدل/.test(w));
       if (row.include == null) row.include = safe && personReady(p);
       if (errors.length) row.include = false;
+    });
+  }
+  /* employees not written on the page. Anyone already recorded for that day is left alone. */
+  function otherRows(dr) {
+    const dates = [...new Set(dr.rows.map(r => r.date))];
+    dr.date = dates.length === 1 && validDate(dates[0]) ? dates[0] : '';
+    if (!dr.date) return [];
+    const listed = new Set(dr.persons.map(p => p.match));
+    return directory().filter(d => !listed.has(d.id)).map(d => {
+      const row = { date: dr.date, status: 'present', ot: null, late: false };
+      const log = getAttendanceLogForHistory(d.emp, dr.date);
+      return { entry: d, row, recorded: isRecorded(log) ? log.status : '', save: !!appStatus(row) && !isRecorded(log) && !dr.skip[d.id] };
     });
   }
   function logFor(entry, row) {
@@ -262,10 +292,11 @@
   }
   function applyAttendance(dr) {
     const rows = dr.rows.filter(r => r.include);
+    const others = dr.others ? otherRows(dr).filter(o => o.save) : [];
     const current = getCurrentMonthStr(), archive = getAttendanceArchive();
     let archiveDirty = false, last = '';
-    rows.forEach(r => {
-      const entry = resolvePerson(dr.persons[r.p]), e = entry.emp, log = logFor(entry, r);
+    rows.map(r => ({ r, entry: resolvePerson(dr.persons[r.p]) })).concat(others.map(o => ({ r: o.row, entry: o.entry }))).forEach(({ r, entry }) => {
+      const e = entry.emp, log = logFor(entry, r);
       if (!e.dailyLogs) e.dailyLogs = {};
       if (e.dailyLogs[r.date] || r.date.slice(0, 7) >= current) e.dailyLogs[r.date] = log;
       else { (archive[String(e.id)] || (archive[String(e.id)] = {}))[r.date] = log; archiveDirty = true; }
@@ -274,7 +305,7 @@
     if (archiveDirty) saveAttendanceArchive(archive);
     const safeToShow = last && last <= getTodayDateStr() && employees.every(e => e.attendanceStartsBlank || getAttendanceLogForHistory(e, last));
     if (safeToShow) activeAttendanceDate = last;
-    return { message: rows.length + ' attendance record(s) saved.' + (safeToShow || !last ? '' : ' Choose ' + last + ' in Select Date to see them.'), tab: 'attendance' };
+    return { message: (rows.length + others.length) + ' attendance record(s) saved' + (others.length ? ' (' + others.length + ' not on the list marked present).' : '.') + (safeToShow || !last ? '' : ' Choose ' + last + ' in Select Date to see them.'), tab: 'attendance' };
   }
 
   /* ================= payroll ================= */
@@ -786,6 +817,7 @@
   const restore = s => Object.entries(s).forEach(([k, v]) => { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); });
   function includedCount(item) {
     const d = item.draft, t = item.type;
+    if (t === 'attendance' && d.others) return d.rows.filter(r => r.include).length + otherRows(d).filter(o => o.save).length;
     if (t === 'attendance' || t === 'production_report') return d.rows.filter(r => r.include).length;
     if (t === 'payroll') return d.persons.reduce((a, p) => a + p.fields.filter(f => f.include).length, 0);
     if (t === 'employee') return d.records.filter(p => p.match === '__new' ? p.create && p.values.name : p.match && p.rows.some(r => r.include)).length;
@@ -799,6 +831,13 @@
       if (d.rows.some(r => r.include && d.persons[r.p].match && d.persons[r.p].match !== '__new' && !d.persons[r.p].confirmed)) out.push('Confirm the suggested employee matches (tick "Yes, correct").');
       const keys = d.rows.filter(r => r.include).map(r => (d.persons[r.p].match || r.p) + '|' + r.date);
       if (new Set(keys).size !== keys.length) out.push('Two ticked rows are for the same person and date. Keep one.');
+    }
+    if (t === 'attendance' && d.others) {
+      otherRows(d);
+      if (!d.date) out.push('To mark the others present, every name on the page needs the same date.');
+      // an unmatched name would otherwise be marked present
+      if (d.persons.some(p => !p.match || (p.match !== '__new' && !p.confirmed))) out.push('Choose or confirm the employee for every name on the list first.');
+      if (d.rows.some(r => r.errors.length)) out.push('Choose a status for every name on the list first.');
     }
     if (t === 'payroll') {
       if (d.persons.some(p => p.fields.some(f => f.include) && !(p.match && (p.match === '__new' || p.confirmed)))) out.push('Select or confirm the employee for every ticked value.');
@@ -868,13 +907,16 @@
       return '<div class="sc-card">' + personHead('persons.' + pi, p) + '<div class="sc-scroll"><table class="sc-t"><thead><tr><th>Save</th><th>Date</th><th>Status</th><th>Late</th><th>OT h</th><th>Checks</th></tr></thead><tbody>' +
         rows.map(({ r, i }) => '<tr class="' + (r.errors.length ? 'sc-row-bad' : r.warns.length ? 'sc-row-warn' : '') + '"><td>' + check('rows.' + i + '.include', r.include, r.errors.length) + '</td>' +
           '<td>' + input(item, 'rows.' + i + '.date', r.date, 'date') + '</td>' +
-          '<td>' + select('rows.' + i + '.status', r.status, Object.entries(STATUS_LABEL), !item.draft.editing && r.status !== 'unclear', 'Status') + '</td>' +
+          '<td>' + select('rows.' + i + '.status', r.status, Object.entries(STATUS_LABEL), !item.draft.editing && !item.draft.listOnly && r.status !== 'unclear', 'Status') + '</td>' +
           '<td>' + check('rows.' + i + '.late', r.late, !item.draft.editing, '') + (r.lateMin ? '<small>' + r.lateMin + ' min</small>' : r.arrival ? '<small>' + esc(r.arrival) + '</small>' : '') + '</td>' +
           '<td>' + input(item, 'rows.' + i + '.ot', r.ot, 'number', 'step="0.5" min="0" style="width:70px"') + '</td>' +
-          '<td>' + (r.existing ? '<div class="sc-muted">Now: ' + esc(r.existing) + '</div>' : '') + notes(r.errors, r.warns) + '</td></tr>').join('') + '</tbody></table></div></div>';
+          '<td>' + (r.reason ? '<div dir="auto"><b>Reason: ' + esc(r.reason) + '</b></div>' : '') + (r.existing ? '<div class="sc-muted">Now: ' + esc(r.existing) + '</div>' : '') + notes(r.errors, r.warns) + '</td></tr>').join('') + '</tbody></table></div></div>';
     }).join('');
-    const sum = attendanceSummary(d);
-    return groups + (d.blanks ? '<div class="sc-muted">' + d.blanks + ' empty cell(s) on the sheet were ignored.</div>' : '') +
+    const sum = attendanceSummary(d), others = otherRows(d);
+    const rest = !d.date ? '' : '<div class="sc-card">' + check('others', d.others, false, 'This page lists only the exceptions: mark everyone else present on ' + d.date) +
+      (d.others ? '<div class="sc-muted">' + others.filter(o => o.save).length + ' employee(s) will be marked present. Untick anyone who should not be.</div>' +
+        others.map(o => '<div dir="auto">' + check('skipped.' + o.entry.id, o.save, !!o.recorded, o.entry.name + (o.recorded ? ' (already recorded: ' + o.recorded + ', not changed)' : '')) + '</div>').join('') : '') + '</div>';
+    return rest + groups + (d.blanks ? '<div class="sc-muted">' + d.blanks + ' empty cell(s) on the sheet were ignored.</div>' : '') +
       (sum.length ? '<h4>After saving</h4><div class="sc-scroll"><table class="sc-t"><thead><tr><th>Employee</th><th>Month</th><th>Present</th><th>Absent</th><th>Vacation</th><th>Unpaid</th><th>Late</th><th>OT h</th><th title="Present ÷ (present + absent + unpaid)">Attendance %</th><th>Payroll total</th></tr></thead><tbody>' +
         sum.map(s => '<tr><td dir="auto">' + esc(s.name) + '</td><td>' + s.month + '</td><td>' + s.present + '</td><td>' + s.absent + '</td><td>' + s.vac + '</td><td>' + s.unpaid + '</td><td>' + s.late + '</td><td>' + s.ot + '</td><td>' + (s.pct == null ? '—' : s.pct + '%') + '</td><td>' + (s.before == null ? '' : money(s.before) + ' → ') + '<b>' + money(s.after) + '</b></td></tr>').join('') + '</tbody></table></div>' : '') +
       '<div class="sc-muted">Late arrivals are saved and shown in the tracker. Your payroll formulas have no lateness rule, so they do not change pay.</div>';
@@ -1042,6 +1084,8 @@
     let value = t.type === 'checkbox' ? t.checked : t.value;
     if (/\.(ot|lateMin|value|qty|bont|hours|extra)$|^price$/.test(path)) value = num(value);
     else if (/\.values\.|^(customer|model|grade)$|\.(machine|addAs)$/.test(path)) value = clean(value);
+    if (path.startsWith('skipped.')) { item.draft.skip[path.slice(8)] = !t.checked; if (pressing) redraw = true; else render$(); return; }
+    if (path === 'others') { item.draft.others = !!value; if (pressing) redraw = true; else render$(); return; }
     const d = item.draft, parts = path.split('.'), owner = setPath(d, path, value);
     if (item.type === 'invoice' || item.type === 'receipt') {
       if (path === 'price') { d.priceFrom = value > 0 ? 'typed' : ''; d.priceNote = 'Typed by you'; }
